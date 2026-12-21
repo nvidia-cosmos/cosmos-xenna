@@ -1523,6 +1523,11 @@ class ActorPool(Generic[T, V]):
             )
             return None
 
+        trace = logger.is_trace_enabled(__name__)
+        if trace:
+            logger.trace(f"[{self._name}] Actor selection for task (origin_node_id: {task.origin_node_id}):")
+            logger.trace(f"  Considered {len(worker_groups_with_free_slots)} actors with free slots:")
+
         def penalty_key(worker_group: _WorkerGroup) -> tuple[bool, int]:
             """Calculates a penalty score for an actor. Lower is better.
 
@@ -1534,24 +1539,24 @@ class ActorPool(Generic[T, V]):
                 - `requires_remote_fetch`: True if actor node != task origin node.
                 - `busyness`: Number of slots currently used by the actor.
             """
-            is_local = worker_group.node_id is not None and worker_group.node_id == task.origin_node_id
-            requires_remote_fetch = not is_local
+            node_id = worker_group.node_id
+            is_local = node_id is not None and node_id == task.origin_node_id
             busyness = sum([self._ready_actors[actor_id].num_used_slots for actor_id in worker_group.actors])
-            return requires_remote_fetch, busyness
+            if trace:
+                logger.trace(
+                    f"    Worker group {worker_group.id_} (node: {node_id}): local={is_local}, busyness={busyness}"
+                )
+            return not is_local, busyness
 
         # Find the actor with the minimum penalty
         best_wg = min(worker_groups_with_free_slots, key=penalty_key)
 
-        logger.trace(f"[{self._name}] Actor selection for task (origin_node_id: {task.origin_node_id}):")
-        logger.trace(f"  Considered {len(worker_groups_with_free_slots)} actors with free slots:")
-        for wg in worker_groups_with_free_slots:
-            requires_remote_fetch, num_used_slots = penalty_key(wg)
-            is_local = not requires_remote_fetch
-            logger.trace(f"    Worker group {wg.id_} (node: {wg.node_id}): local={is_local}, busyness={num_used_slots}")
-        logger.trace(f"  Selected: Worker group {best_wg.id_} (node: {best_wg.node_id})")
+        selected_node = best_wg.node_id
+        if trace:
+            logger.trace(f"  Selected: Worker group {best_wg.id_} (node: {selected_node})")
 
         # metrics
-        schedule_affinity = "local" if is_local else "remote"
+        schedule_affinity = "local" if selected_node is not None and selected_node == task.origin_node_id else "remote"
         self._metrics_schedule_task_count.inc(tags={"stage": self._name, "affinity": schedule_affinity})
 
         return best_wg.id_

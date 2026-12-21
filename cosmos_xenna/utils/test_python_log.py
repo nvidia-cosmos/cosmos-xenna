@@ -913,3 +913,21 @@ def test_revived_logger_seq_does_not_collide_with_native_stream():
     # Single counter, single stamp site: strictly increasing across both
     # streams, not just within each one -- the gap-free guarantee restored.
     assert seqs == sorted(seqs), seqs
+
+
+def test_trace_guard_follows_module_rules_and_reload():
+    code = """
+import os
+import sys
+from cosmos_xenna.utils import python_log as log
+
+assert log.is_trace_enabled("pkg.worker")
+assert not log.is_trace_enabled("pkg.worker.io")
+assert not log.is_trace_enabled("other")
+os.environ["PYTHON_LOG"] = "off"
+log.reload_from_env()
+assert not log.is_trace_enabled("pkg.worker")
+print("trace rules checked", file=sys.stderr)
+"""
+    err = _run_code_and_capture_stderr(code, {"PYTHON_LOG": "info,pkg.*=trace,pkg.worker.io=off"}, [_pkg_root()])
+    assert "trace rules checked" in err
