@@ -88,6 +88,7 @@ class _RuntimeState:
     """Mutable runtime state for this module's initialization."""
 
     configured: bool = False
+    threshold: Optional[Callable[[str], Optional[int]]] = None
     # Loguru handler IDs this module added; reconfiguration removes only these.
     sink_ids: List[int] = field(default_factory=list)
 
@@ -467,18 +468,8 @@ def _module_path_from_record(record: Mapping[str, Any]) -> str:
     return leaf
 
 
-def _make_filter(config: _LogConfig) -> Callable[[Mapping[str, Any]], bool]:
-    """
-    Build and return a filter callable suitable for a Loguru sink.
-
-    The filter determines, for each record, whether it should be emitted based on
-    the most specific matching rule (longest matching pattern) or the default
-    threshold when no pattern matches.
-
-    This filter does not stamp `seq`: that is `_LoguruToStdlibBridge.emit`'s job,
-    and its sole job, so there is exactly one tick of `_SEQ_COUNTER` per emitted
-    record regardless of which process's code is running `emit` (see there).
-    """
+def _make_threshold_selector(config: _LogConfig) -> Callable[[str], Optional[int]]:
+    """Resolve module thresholds for both sink filtering and expensive trace diagnostics."""
     level_no = {name: _logger.level(name).no for name in _LEVEL_ALIASES.values() if name != "OFF"}
     default_no = None if config.default_level_name == "OFF" else level_no[config.default_level_name]
     compiled = [(r.pattern, None if r.level_name == "OFF" else level_no[r.level_name]) for r in config.rules]
@@ -491,6 +482,27 @@ def _make_filter(config: _LogConfig) -> Callable[[Mapping[str, Any]], bool]:
                 if plen > best[0]:
                     best = (plen, no)
         return best[1] if best[0] >= 0 else default_no
+
+    return select_threshold
+
+
+def is_trace_enabled(module: str) -> bool:
+    """Return whether PYTHON_LOG enables TRACE for a dotted module name."""
+    return _STATE.threshold is not None and _STATE.threshold(module) == _TRACE_LEVEL_NO
+
+
+def _make_filter(select_threshold: Callable[[str], Optional[int]]) -> Callable[[Mapping[str, Any]], bool]:
+    """
+    Build and return a filter callable suitable for a Loguru sink.
+
+    The filter determines, for each record, whether it should be emitted based on
+    the most specific matching rule (longest matching pattern) or the default
+    threshold when no pattern matches.
+
+    This filter does not stamp `seq`: that is `_LoguruToStdlibBridge.emit`'s job,
+    and its sole job, so there is exactly one tick of `_SEQ_COUNTER` per emitted
+    record regardless of which process's code is running `emit` (see there).
+    """
 
     def _filter(record: Mapping[str, Any]) -> bool:
         mod = _module_path_from_record(record)
@@ -535,7 +547,8 @@ def _configure_from_env() -> None:
     # keep working while these fields ride on every record.
     _logger.configure(extra=_identity_extra() if json_mode else {})
     config = _parse_env(env)
-    filt = _make_filter(config)
+    _STATE.threshold = _make_threshold_selector(config)
+    filt = _make_filter(_STATE.threshold)
     if json_mode:
         _install_stdlib_level_names()
         # format="{message}" keeps the raw (tag-prefixed) message so the downstream
